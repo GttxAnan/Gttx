@@ -139,7 +139,11 @@ def db_clear_session(session_id):
         logger.error(f"Supabase cleanup failed: {e}")
 
 
-def find_start_page(reader):
+def find_start_page(reader, pdf_type='book'):
+    if pdf_type == 'news': return 0 # News usually starts immediately
+    if pdf_type == 'research': return 0 # Abstract usually on page 1
+
+    # Book Logic
     start_patterns = [re.compile(r"^\s*introduction\s*$", re.IGNORECASE | re.MULTILINE), re.compile(r"^\s*preface\s*$", re.IGNORECASE | re.MULTILINE), re.compile(r"^\s*chapter\s*1\s*$", re.IGNORECASE | re.MULTILINE), re.compile(r"^\s*1\s*$", re.IGNORECASE | re.MULTILINE)]
     exclude_patterns = [re.compile(r"^\s*contents\s*$", re.IGNORECASE | re.MULTILINE), re.compile(r"^\s*index\s*$", re.IGNORECASE | re.MULTILINE)]
     
@@ -153,15 +157,24 @@ def find_start_page(reader):
         except: continue
     return 0
 
-def find_end_page(reader, start_page):
+def find_end_page(reader, start_page, pdf_type='book'):
     num_pages = len(reader.pages)
-    end_patterns = [re.compile(r"^\s*index\s*$", re.IGNORECASE | re.MULTILINE), re.compile(r"^\s*bibliography\s*$", re.IGNORECASE | re.MULTILINE)]
+    
+    end_patterns = [re.compile(r"^\s*index\s*$", re.IGNORECASE | re.MULTILINE)]
+    
+    if pdf_type == 'research':
+        end_patterns.append(re.compile(r"^\s*references\s*$", re.IGNORECASE | re.MULTILINE))
+        end_patterns.append(re.compile(r"^\s*bibliography\s*$", re.IGNORECASE | re.MULTILINE))
+    elif pdf_type == 'book':
+        end_patterns.append(re.compile(r"^\s*bibliography\s*$", re.IGNORECASE | re.MULTILINE))
+
     for i in range(num_pages - 1, start_page, -1):
         try:
             text = reader.pages[i].extract_text()
             if text and any(p.search(text) for p in end_patterns): return i
         except: continue
     return num_pages
+
 
 def smart_chunk_text(text, max_chars=4500):
     text = text.replace('\n', ' ').strip()
@@ -191,13 +204,15 @@ def generate_audio_google(text, output_file, voice_name="en-US-Journey-D"):
     response = client.synthesize_speech(input=input_text, voice=voice, audio_config=audio_config)
     with open(output_file, "wb") as out: out.write(response.audio_content)
 
-async def process_pdf_async(task_id, file_path, original_filename, engine='edge', session_id='default'):
+
+async def process_pdf_async(task_id, file_path, original_filename, engine='edge', session_id='default', pdf_type='book'):
     try:
+        start_time = time.time()
         tasks[task_id].update({'status': 'processing', 'progress': 5, 'message': 'Analyzing PDF...'})
         
         reader = PdfReader(file_path)
-        start_page = find_start_page(reader)
-        end_page = find_end_page(reader, start_page)
+        start_page = find_start_page(reader, pdf_type)
+        end_page = find_end_page(reader, start_page, pdf_type)
         
         text = ""
         for i in range(start_page, end_page):
@@ -207,26 +222,52 @@ async def process_pdf_async(task_id, file_path, original_filename, engine='edge'
         if not text.strip(): raise Exception("No text found")
         
         tasks[task_id].update({'progress': 20, 'message': 'Chunking text...'})
-        chunks = smart_chunk_text(text)
+        chunks = smart_chunk_text(text) # Should produce fewer, larger chunks now
+        total_chars = sum(len(c) for c in chunks)
+        chars_processed = 0
         
         temp_dir = os.path.join(OUTPUT_FOLDER, task_id)
         os.makedirs(temp_dir, exist_ok=True)
         
-        # Process chunks (Simplified for brevity, assuming similar logic to original)
-        chunk_files = []
-        for i, chunk in enumerate(chunks):
-            if tasks[task_id].get('cancelled'): raise asyncio.CancelledError()
-            chunk_file = os.path.join(temp_dir, f"chunk_{i}.mp3")
-            try:
-                if engine == 'google': await asyncio.to_thread(generate_audio_google, chunk, chunk_file)
-                else: await generate_audio_edge(chunk, chunk_file)
-                chunk_files.append(chunk_file)
-            except Exception as e:
-                logger.error(f"Chunk {i} failed: {e}")
-                # Fallback logic omitted for brevity, but should be here
-            
-            tasks[task_id]['progress'] = 20 + int((i + 1) / len(chunks) * 70)
-            tasks[task_id]['message'] = f'Converting chunk {i+1}/{len(chunks)}...'
+        chunk_files = [None] * len(chunks) # Pre-allocate to keep order
+        
+        # Concurrency Control
+        sem = asyncio.Semaphore(5) # Process 5 chunks at a time (Parallelism!)
+        
+        async def process_chunk(i, chunk):
+            nonlocal chars_processed
+            async with sem:
+                if tasks[task_id].get('cancelled'): return # Don't raise here, handled in main loop checks
+                
+                chunk_file = os.path.join(temp_dir, f"chunk_{i}.mp3")
+                try:
+                    if engine == 'google': await asyncio.to_thread(generate_audio_google, chunk, chunk_file)
+                    else: await generate_audio_edge(chunk, chunk_file)
+                    
+                    if tasks[task_id].get('cancelled'): return
+
+                    chunk_files[i] = chunk_file
+                    
+                    # Update Progress & ETC
+                    chars_processed += len(chunk)
+                    elapsed = time.time() - start_time
+                    rate = chars_processed / elapsed if elapsed > 0 else 0
+                    remaining_chars = total_chars - chars_processed
+                    etc = remaining_chars / rate if rate > 0 else 0
+                    
+                    progress = 20 + int((chars_processed / total_chars) * 70)
+                    tasks[task_id]['progress'] = min(progress, 90)
+                    tasks[task_id]['message'] = f'Converting... {int(chars_processed/total_chars*100)}%'
+                    tasks[task_id]['etc_seconds'] = int(etc)
+                    
+                except Exception as e:
+                    logger.error(f"Chunk {i} failed: {e}")
+                    raise e
+
+        # Run chunks in parallel
+        await asyncio.gather(*(process_chunk(i, c) for i, c in enumerate(chunks)))
+        
+        if tasks[task_id].get('cancelled'): raise asyncio.CancelledError()
 
         # Merge
         tasks[task_id]['message'] = 'Merging audio...'
@@ -235,7 +276,8 @@ async def process_pdf_async(task_id, file_path, original_filename, engine='edge'
         
         with open(final_path, 'wb') as outfile:
             for f in chunk_files:
-                with open(f, 'rb') as infile: outfile.write(infile.read())
+                if f and os.path.exists(f):
+                    with open(f, 'rb') as infile: outfile.write(infile.read())
         
         # Upload to Supabase
         tasks[task_id]['message'] = 'Uploading...'
@@ -264,16 +306,18 @@ async def process_pdf_async(task_id, file_path, original_filename, engine='edge'
         shutil.rmtree(temp_dir)
         if os.path.exists(file_path): os.remove(file_path)
 
-        tasks[task_id].update({'status': 'completed', 'progress': 100, 'message': 'Complete', 'result': public_url})
+        tasks[task_id].update({'status': 'completed', 'progress': 100, 'message': 'Complete', 'result': public_url, 'etc_seconds': 0})
 
+    except asyncio.CancelledError:
+        tasks[task_id].update({'status': 'cancelled', 'message': 'Cancelled'})
     except Exception as e:
         logger.error(f"Task failed: {e}")
         tasks[task_id].update({'status': 'failed', 'message': str(e)})
 
-def run_async_process(task_id, file_path, original_filename, engine, session_id):
+def run_async_process(task_id, file_path, original_filename, engine, session_id, pdf_type='book'):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    loop.run_until_complete(process_pdf_async(task_id, file_path, original_filename, engine, session_id))
+    loop.run_until_complete(process_pdf_async(task_id, file_path, original_filename, engine, session_id, pdf_type))
     loop.close()
 
 # --- Routes ---
@@ -286,7 +330,10 @@ def upload_file():
     if 'file' not in request.files: return jsonify({'error': 'No file'}), 400
     file = request.files['file']
     session_id = request.form.get('session_id') or get_session_id()
-    
+    pdf_type = request.form.get('type', 'book')
+    if pdf_type not in ['book', 'research', 'news']:
+        return jsonify({'error': 'Invalid PDF type. Allowed: book, research, news'}), 400
+
     task_id = str(uuid.uuid4())
     ext = os.path.splitext(file.filename)[1]
     file_path = os.path.join(UPLOAD_FOLDER, f"{task_id}{ext}")
@@ -295,7 +342,7 @@ def upload_file():
     tasks[task_id] = {'status': 'queued', 'progress': 0, 'cancelled': False, 'pause_event': threading.Event()}
     tasks[task_id]['pause_event'].set()
     
-    threading.Thread(target=run_async_process, args=(task_id, file_path, file.filename, request.form.get('engine', 'edge'), session_id)).start()
+    threading.Thread(target=run_async_process, args=(task_id, file_path, file.filename, request.form.get('engine', 'edge'), session_id, pdf_type)).start()
     return jsonify({'task_id': task_id})
 
 @app.route('/status/<task_id>')

@@ -60,8 +60,10 @@ python -m http.server 3000
 ### Frontend (Vercel)
 1. Create a **New Project** on Vercel.
 2. Import the `frontend` directory from the repo.
-3. Vercel should automatically detect the HTML project.
-4. **Crucial**: Update `frontend/vercel.json` and replace `https://YOUR_BACKEND_URL` with your actual Render Backend URL.
+3. **Environment Variables**: Add `BACKEND_URL` = `https://your-backend.onrender.com`.
+4. **Build Settings**:
+    - **Build Command**: `echo "window.BACKEND_URL='$BACKEND_URL';" > config.js`
+    - **Output Directory**: `.` (dot)
 5. Deploy.
 
 ### Database (Supabase)

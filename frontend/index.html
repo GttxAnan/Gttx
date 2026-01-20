@@ -255,6 +255,16 @@
                 <button class="engine-btn" onclick="setEngine('google')" id="btn-google">Premium Journey</button>
             </div>
 
+            <!-- Type Selection -->
+            <div style="margin-bottom: 2rem;">
+                <select id="pdf-type"
+                    style="background: rgba(0,0,0,0.3); color: #fff; border: 1px solid var(--glass-border); padding: 10px; border-radius: 10px; width: 100%; max-width: 200px;">
+                    <option value="book">Book (Standard)</option>
+                    <option value="research">Research Paper</option>
+                    <option value="news">News Article</option>
+                </select>
+            </div>
+
             <!-- Upload Area -->
             <div class="upload-area" id="drop-zone" onclick="document.getElementById('file-input').click()">
                 <div class="upload-icon">📄</div>
@@ -425,6 +435,7 @@
             const formData = new FormData();
             formData.append('file', file);
             formData.append('engine', currentEngine);
+            formData.append('type', document.getElementById('pdf-type').value);
 
             try {
                 const res = await fetch(`${window.BACKEND_URL}/upload`, { method: 'POST', body: formData });
@@ -482,12 +493,25 @@
             document.getElementById('progress-fill').style.width = `${progress}%`;
             document.getElementById('status-text').innerText = data.message;
 
-            // Simple ETC placeholder logic
-            if (progress > 0 && progress < 100) {
-                document.getElementById('etc-text').innerText = 'Estimated time: ~' + Math.ceil((100 - progress) / 2) + 's remaining';
+            // Real-time ETC from Backend
+            if (data.etc_seconds !== undefined && data.etc_seconds > 0) {
+                document.getElementById('etc-text').innerText = 'Estimated time: ~' + formatTime(data.etc_seconds) + ' remaining';
+            } else if (progress > 0 && progress < 100) {
+                document.getElementById('etc-text').innerText = 'Estimated time: Calculating...';
             } else {
                 document.getElementById('etc-text').innerText = '';
             }
+
+            // Debug info
+            console.log("Current Backend URL:", window.BACKEND_URL);
+            document.getElementById('status-text').title = "Backend: " + window.BACKEND_URL; // Hover tooltip
+        }
+
+        function formatTime(seconds) {
+            if (seconds < 60) return seconds + "s";
+            const m = Math.floor(seconds / 60);
+            const s = seconds % 60;
+            return `${m}m ${s}s`;
         }
 
         function showResult(data) {
